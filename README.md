@@ -173,6 +173,21 @@ scraped again by whoever claims them next. A rejected token, a missing
 permission or a request the server considers malformed ends the worker.
 
 
+## ddcs-store
+
+Media files are uploaded to ddcs-store over SFTP; metadata scraping doesn't
+need this.
+
+1. Send your public SSH key (`~/.ssh/id_ed25519.pub`; create it with
+   `ssh-keygen -t ed25519 -N ""` if missing) to the ddcs-store admin, who
+   adds it to the workers' shared account. The key must not have a
+   passphrase.
+2. Set `SFTP_HOST` and `SFTP_USER` in `.env` (other options: `.env.example`).
+3. Connect to the institution's VPN and run `uv run ddcs-scraper check-store`.
+
+The first connection saves ddcs-store's host key to `~/.ssh/known_hosts`; later
+connections are refused if it changes.
+
 ## Development
 
 ```bash

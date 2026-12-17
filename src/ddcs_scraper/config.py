@@ -1,8 +1,11 @@
 import os
 import socket
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
+
+from ddcs_scraper.store import DEFAULT_KEY_PATH, DEFAULT_KNOWN_HOSTS, SftpSettings
 
 # Limits the server enforces (ddcs.metadata.scraper.serializers in ddcs-app).
 MAX_CLAIM_LIMIT = 500
@@ -49,11 +52,10 @@ class Settings:
             msg = "DDCS_API_TOKEN must be set."
             raise ConfigError(msg)
 
-        scraper_id = os.environ.get("DDCS_SCRAPER_ID", "").strip()
         return cls(
             api_url=api_url,
             api_token=api_token,
-            scraper_id=(scraper_id or socket.gethostname())[:MAX_SCRAPER_ID_LENGTH],
+            scraper_id=scraper_id_from_env(),
             claim_limit=_int("DDCS_CLAIM_LIMIT", 100, 1, MAX_CLAIM_LIMIT),
             submit_batch_size=_int(
                 "DDCS_SUBMIT_BATCH_SIZE", 10, 1, MAX_RESULTS_PER_REQUEST
@@ -65,6 +67,33 @@ class Settings:
             fetch_captions=_bool("TIKTOK_FETCH_CAPTIONS", default=True),
             log_level=os.environ.get("LOG_LEVEL", "").strip().upper() or "INFO",
         )
+
+
+def scraper_id_from_env() -> str:
+    """This instance's name: ``DDCS_SCRAPER_ID``, or the host name."""
+    scraper_id = os.environ.get("DDCS_SCRAPER_ID", "").strip()
+    return (scraper_id or socket.gethostname())[:MAX_SCRAPER_ID_LENGTH]
+
+
+def sftp_settings_from_env() -> SftpSettings:
+    """Read how to reach ddcs-store from the environment and a ``.env`` file.
+
+    Only needed for uploading media, so the metadata worker runs without
+    these variables.
+    """
+    load_dotenv(find_dotenv(usecwd=True))
+    missing = [name for name in ("SFTP_HOST", "SFTP_USER") if _raw(name) is None]
+    if missing:
+        msg = f"Set these to reach ddcs-store: {', '.join(missing)}."
+        raise ConfigError(msg)
+    return SftpSettings(
+        host=os.environ["SFTP_HOST"].strip(),
+        port=_int("SFTP_PORT", 22, 1, 65535),
+        user=os.environ["SFTP_USER"].strip(),
+        key_path=Path(_raw("SFTP_KEY_PATH") or DEFAULT_KEY_PATH).expanduser(),
+        known_hosts=Path(_raw("SFTP_KNOWN_HOSTS") or DEFAULT_KNOWN_HOSTS).expanduser(),
+        root=_raw("SFTP_ROOT") or ".",
+    )
 
 
 def _raw(name: str) -> str | None:

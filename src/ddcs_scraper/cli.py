@@ -7,7 +7,13 @@ from types import FrameType
 
 from ddcs_scraper import __version__
 from ddcs_scraper.api import DDCSClient
-from ddcs_scraper.config import ConfigError, Settings
+from ddcs_scraper.config import (
+    ConfigError,
+    Settings,
+    scraper_id_from_env,
+    sftp_settings_from_env,
+)
+from ddcs_scraper.store import MediaStore, StoreError
 from ddcs_scraper.worker import EXIT_API_ERROR, Worker, make_scraper
 
 logger = logging.getLogger(__name__)
@@ -16,6 +22,7 @@ logger = logging.getLogger(__name__)
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ddcs-scraper",
+        usage="%(prog)s [-h] [--once] [--max-videos N] [--version] [check-store]",
         description=(
             "Claim videos from a ddcs-app instance, scrape their metadata from "
             "tiktok.com and post the results back. Configured through the "
@@ -39,7 +46,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
+    commands = parser.add_subparsers(dest="command", metavar="command")
+    commands.add_parser(
+        "check-store",
+        help="check the connection to ddcs-store: upload and rename a test file",
+        description=(
+            "Connect to ddcs-store with the SFTP_* settings, upload a small test "
+            "file and rename it, then exit. The file stays on the store, in "
+            ".ddcs-scraper-check/, and is replaced by the next check."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.command == "check-store":
+        return check_store()
 
     try:
         settings = Settings.from_env()
@@ -74,6 +93,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     logger.info("Scraper '%s' working for %s.", settings.scraper_id, settings.api_url)
     return worker.run(once=args.once, max_videos=args.max_videos)
+
+
+def check_store() -> int:
+    """Connect to ddcs-store and store a test file; report the outcome."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    try:
+        settings = sftp_settings_from_env()
+        with MediaStore.connect(settings) as store:
+            stored = store.check(scraper_id_from_env())
+    except (ConfigError, StoreError) as e:
+        sys.stderr.write(f"ddcs-store is not usable: {e}\n")
+        return EXIT_API_ERROR
+    sys.stdout.write(
+        f"ddcs-store works: stored {stored.path} ({stored.size_bytes} bytes) "
+        f"at {settings.host}.\n"
+    )
+    return 0
 
 
 def _stop_on_signals(stop: threading.Event) -> None:
