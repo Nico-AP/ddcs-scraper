@@ -1,6 +1,7 @@
 """Works on ddcs-app's scrape queue: claim videos, scrape them, report back.
 
-The handling of blocks and failures follows the built-in scraper of ddcs-app
+The pages are loaded with tiktok-metadata-kit. The handling of blocks and
+failures follows the built-in scraper of ddcs-app
 (``ScraperService.scrape_batch``), so that a video is treated the same
 whichever scraper gets it.
 """
@@ -8,16 +9,20 @@ whichever scraper gets it.
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ddcs_scraper.api import Claim, DDCSApiError, DDCSClient, DDCSRequestError
-from ddcs_scraper.tiktok.exceptions import (
-    TikTokBlockedError,
-    TikTokItemUnavailableError,
-    TikTokScraperError,
+from tiktok_metadata_kit.scraper import (
+    BlockedError,
+    RetryPolicy,
+    ScraperError,
+    TikTokScraper,
+    Video,
+    VideoUnavailableError,
 )
-from ddcs_scraper.tiktok.scraper import TikTokScraper
+
+from ddcs_scraper.api import Claim, DDCSApiError, DDCSClient, DDCSRequestError
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,14 @@ COOLDOWN_MAX_SECONDS = 24 * 60 * 60
 EXIT_OK = 0
 EXIT_ABORTED = 1
 EXIT_API_ERROR = 2
+
+# Overwriting the kit's retry policy so that the worker has full control.
+WORKER_RETRY_POLICY = RetryPolicy(max_cooldowns=0, max_failures=None)
+
+
+def make_scraper(delay: float, jitter: float) -> Callable[[], TikTokScraper]:
+    """A function that creates scrapers paced as given, for :class:`Worker`."""
+    return lambda: TikTokScraper(delay=delay, jitter=jitter, retry=WORKER_RETRY_POLICY)
 
 
 @dataclass
@@ -103,24 +116,26 @@ class Worker:
     def __init__(  # noqa: PLR0913
         self,
         api: DDCSClient,
-        scraper: TikTokScraper,
+        new_scraper: Callable[[], TikTokScraper],
         *,
         claim_limit: int = 100,
         submit_batch_size: int = 10,
         idle_seconds: float = 300.0,
         fetch_captions: bool = True,
+        caption_delay: float = 0.0,
         stop: threading.Event | None = None,
     ) -> None:
+        self.new_scraper = new_scraper
+        self.scraper = new_scraper()
         self.api = api
-        self.scraper = scraper
         self.claim_limit = claim_limit
         self.submit_batch_size = submit_batch_size
         self.idle_seconds = idle_seconds
         self.fetch_captions = fetch_captions
-        # Set to make the worker finish the video it is on and wind down.
+        self.caption_delay = caption_delay
         self.stop = stop or threading.Event()
 
-    def run(self, *, once: bool = False, max_videos: int | None = None) -> int:  # noqa: C901
+    def run(self, *, once: bool = False, max_videos: int | None = None) -> int:
         """Work on the queue until stopped.
 
         Args:
@@ -131,6 +146,12 @@ class Worker:
         Returns:
             A process exit code.
         """
+        try:
+            return self._run(once=once, max_videos=max_videos)
+        finally:
+            self.scraper.close()
+
+    def _run(self, *, once: bool, max_videos: int | None) -> int:  # noqa: C901
         consecutive_aborts = 0
         remaining = max_videos
         while not self.stop.is_set():
@@ -213,7 +234,7 @@ class Worker:
         # individual ones (pages are still being served: reported as failed)
         # or the start of a streak (suspected block: videos released, so no
         # attempt is counted for them).
-        failure_streak: list[tuple[int, TikTokScraperError]] = []
+        failure_streak: list[tuple[int, ScraperError]] = []
 
         def report(video_id: int, outcome: str, **fields: Any) -> None:  # noqa: ANN401
             del unreported[video_id]
@@ -239,8 +260,8 @@ class Worker:
 
             stats.requested += 1
             try:
-                data = self.scraper.scrape_video(video_id)
-            except TikTokBlockedError:
+                video = self._get_video(video_id)
+            except BlockedError:
                 # Says nothing about the video: it goes back to the queue.
                 stats.blocked += 1
                 consecutive_blocks += 1
@@ -248,7 +269,7 @@ class Worker:
                     stats.aborted = True
                     stats.abort_reason = ABORT_REASON_BLOCKED
                     break
-            except TikTokItemUnavailableError as error:
+            except VideoUnavailableError as error:
                 # A definite answer about this video, so pages are served.
                 consecutive_blocks = 0
                 report_failures()
@@ -259,7 +280,7 @@ class Worker:
                     error_msg=error.status_msg or "",
                 )
                 stats.unavailable += 1
-            except TikTokScraperError as error:
+            except ScraperError as error:
                 failure_streak.append((video_id, error))
                 if len(failure_streak) >= self.CONSECUTIVE_FAILURES_BEFORE_ABORT:
                     failure_streak.clear()
@@ -269,33 +290,54 @@ class Worker:
             else:
                 consecutive_blocks = 0
                 report_failures()
-                result: dict[str, Any] = {"data": data}
+                result: dict[str, Any] = {"data": video.raw}
                 if self.fetch_captions:
-                    result["caption"] = self._fetch_caption(video_id, data, stats)
+                    result["caption"] = self._fetch_caption(video, stats)
                 report(video_id, "success", **result)
                 stats.scraped += 1
 
         # A streak too short to abort on: ordinary failures.
         report_failures()
 
-    def _fetch_caption(
-        self, video_id: int, data: dict[str, Any], stats: RoundStats
-    ) -> dict[str, Any]:
+    def _get_video(self, video_id: int) -> Video:
+        """Load a video's page; if TikTok refuses it, once more in a new session.
+
+        Raises:
+            BlockedError: TikTok refused the page also in the new session.
+            VideoUnavailableError: TikTok reports the video as gone or private.
+            ScraperError: The page could not be loaded or read.
+        """
+        try:
+            return self.scraper.get_video(video_id)
+        except BlockedError:
+            self.scraper.close()
+            self.scraper = self.new_scraper()
+            # The new scraper is not paced yet; keep to the usual interval.
+            self.stop.wait(self.scraper.delay)
+            return self.scraper.get_video(video_id)
+
+    def _fetch_caption(self, video: Video, stats: RoundStats) -> dict[str, Any]:
         """Get the video's original-language caption in the shape the API expects.
 
+        The caption is a separate file the page only links to; the link
+        expires within days, so this happens right after the page was loaded.
         Never raises for a caption problem: the video data is worth
         submitting without it.
         """
+        if not video.has_caption:
+            return {"status": "none_available"}
+        if self.caption_delay:
+            self.stop.wait(self.caption_delay)
         try:
-            caption = self.scraper.fetch_original_caption(data)
-        except TikTokScraperError as e:
-            logger.warning("Could not fetch caption for video %s: %s", video_id, e)
+            caption = self.scraper.get_caption(video)
+        except ScraperError as e:
+            logger.warning("Could not fetch caption for video %s: %s", video.id, e)
             stats.captions_failed += 1
             return {"status": "failed"}
 
         if caption is None:
             return {"status": "none_available"}
-        if not caption["vtt"]:
+        if not caption.vtt:
             # The server requires a non-empty file for "fetched".
             stats.captions_failed += 1
             return {"status": "failed"}
@@ -303,9 +345,9 @@ class Worker:
         stats.captions_fetched += 1
         return {
             "status": "fetched",
-            "vtt": caption["vtt"],
-            "language": caption["language"][:32],
-            "is_auto_generated": caption["is_auto_generated"],
+            "vtt": caption.vtt,
+            "language": caption.language[:32],
+            "is_auto_generated": caption.is_auto_generated,
         }
 
     @staticmethod

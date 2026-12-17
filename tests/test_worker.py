@@ -1,12 +1,14 @@
 import pytest
+from tiktok_metadata_kit.scraper import (
+    BlockedError,
+    Caption,
+    PageStructureError,
+    RequestError,
+    Video,
+    VideoUnavailableError,
+)
 
 from ddcs_scraper.api import Claim, DDCSApiError, DDCSAuthError
-from ddcs_scraper.tiktok.exceptions import (
-    TikTokBlockedError,
-    TikTokClientGetError,
-    TikTokDataExtractionError,
-    TikTokItemUnavailableError,
-)
 from ddcs_scraper.worker import (
     EXIT_ABORTED,
     EXIT_API_ERROR,
@@ -46,29 +48,48 @@ class FakeApi:
 
 
 class FakeScraper:
-    """Answers per video ID: a dict (the itemStruct) or an exception to raise."""
+    """Answers per video ID: an itemStruct dict or an exception to raise.
+
+    With a ``caption``, every video has one: the Caption to return or an
+    exception to raise.
+    """
+
+    delay = 0.0
 
     def __init__(self, pages=None, caption=None):
         self.pages = pages or {}
         self.caption = caption
         self.requested = []
+        self.closed = False
 
-    def scrape_video(self, video_id):
+    def get_video(self, video_id):
         self.requested.append(video_id)
         page = self.pages.get(video_id, {"id": str(video_id)})
         if isinstance(page, Exception):
             raise page
-        return page
+        if self.caption is not None:
+            page = {**page, "video": {"claInfo": {"captionInfos": [_CAPTION_INFO]}}}
+        return Video.from_raw(page)
 
-    def fetch_original_caption(self, data):
+    def get_caption(self, video):
         if isinstance(self.caption, Exception):
             raise self.caption
         return self.caption
 
+    def close(self):
+        self.closed = True
+
+
+_CAPTION_INFO = {
+    "isOriginalCaption": True,
+    "captionFormat": "webvtt",
+    "url": "https://example.com/caption.vtt",
+}
+
 
 def make_worker(api, scraper, **kwargs):
     kwargs.setdefault("idle_seconds", 0)
-    return Worker(api, scraper, **kwargs)
+    return Worker(api, lambda: scraper, **kwargs)
 
 
 def outcomes(api):
@@ -77,7 +98,7 @@ def outcomes(api):
 
 def test_success_is_submitted_with_raw_data_and_caption():
     api = FakeApi([1])
-    caption = {"language": "deu-DE", "is_auto_generated": False, "vtt": "WEBVTT\n"}
+    caption = Caption(language="deu-DE", is_auto_generated=False, vtt="WEBVTT\n")
     worker = make_worker(api, FakeScraper(caption=caption))
 
     stats = worker.run_round(10)
@@ -85,7 +106,10 @@ def test_success_is_submitted_with_raw_data_and_caption():
     assert api.submitted[1] == {
         "id_tiktok": 1,
         "outcome": "success",
-        "data": {"id": "1"},
+        "data": {
+            "id": "1",
+            "video": {"claInfo": {"captionInfos": [_CAPTION_INFO]}},
+        },
         "caption": {
             "status": "fetched",
             "vtt": "WEBVTT\n",
@@ -102,9 +126,15 @@ def test_caption_states():
     assert api.submitted[1]["caption"] == {"status": "none_available"}
 
     api = FakeApi([1])
-    scraper = FakeScraper(caption=TikTokClientGetError("cdn"))
+    scraper = FakeScraper(caption=RequestError("cdn"))
     stats = make_worker(api, scraper).run_round(10)
     assert api.submitted[1]["outcome"] == "success"
+    assert api.submitted[1]["caption"] == {"status": "failed"}
+    assert stats.captions_failed == 1
+
+    api = FakeApi([1])
+    empty = Caption(language="deu-DE", is_auto_generated=True, vtt="")
+    stats = make_worker(api, FakeScraper(caption=empty)).run_round(10)
     assert api.submitted[1]["caption"] == {"status": "failed"}
     assert stats.captions_failed == 1
 
@@ -115,7 +145,7 @@ def test_caption_states():
 
 def test_unavailable_reports_tiktok_status_code():
     api = FakeApi([1])
-    scraper = FakeScraper({1: TikTokItemUnavailableError(10204, "item doesn't exist")})
+    scraper = FakeScraper({1: VideoUnavailableError(10204, "item doesn't exist")})
 
     make_worker(api, scraper).run_round(10)
 
@@ -129,14 +159,14 @@ def test_unavailable_reports_tiktok_status_code():
 
 def test_single_failure_is_reported_as_failed():
     api = FakeApi([1, 2])
-    scraper = FakeScraper({1: TikTokDataExtractionError("no key")})
+    scraper = FakeScraper({1: PageStructureError("no key")})
 
     stats = make_worker(api, scraper).run_round(10)
 
     assert api.submitted[1] == {
         "id_tiktok": 1,
         "outcome": "failed",
-        "error_type": "TikTokDataExtractionError",
+        "error_type": "PageStructureError",
         "error_msg": "no key",
     }
     assert outcomes(api)[2] == "success"
@@ -146,7 +176,7 @@ def test_single_failure_is_reported_as_failed():
 def test_failure_streak_aborts_and_releases_instead_of_failing():
     ids = list(range(1, 9))
     api = FakeApi(ids)
-    scraper = FakeScraper({i: TikTokDataExtractionError("x") for i in ids})
+    scraper = FakeScraper({i: PageStructureError("x") for i in ids})
 
     stats = make_worker(api, scraper).run_round(10)
 
@@ -160,13 +190,14 @@ def test_failure_streak_aborts_and_releases_instead_of_failing():
 
 def test_blocks_abort_and_everything_unscraped_is_released():
     api = FakeApi([1, 2, 3, 4, 5])
-    scraper = FakeScraper({i: TikTokBlockedError("403") for i in (2, 3, 4)})
+    scraper = FakeScraper({i: BlockedError("403") for i in (2, 3, 4)})
 
     stats = make_worker(api, scraper).run_round(10)
 
     assert stats.aborted
     assert stats.abort_reason == "blocked"
-    assert scraper.requested == [1, 2, 3, 4]
+    # Each refused page is tried once more in a new session.
+    assert scraper.requested == [1, 2, 2, 3, 3, 4, 4]
     assert outcomes(api) == {
         1: "success",
         2: "released",
@@ -178,13 +209,34 @@ def test_blocks_abort_and_everything_unscraped_is_released():
 
 def test_block_streak_is_reset_by_a_served_page():
     api = FakeApi([1, 2, 3, 4, 5])
-    scraper = FakeScraper({i: TikTokBlockedError("403") for i in (1, 2, 4, 5)})
+    scraper = FakeScraper({i: BlockedError("403") for i in (1, 2, 4, 5)})
 
     stats = make_worker(api, scraper).run_round(10)
 
     assert not stats.aborted
     assert outcomes(api)[3] == "success"
     assert stats.released == 4
+
+
+def test_refused_page_is_tried_again_in_a_new_session():
+    api = FakeApi([1, 2])
+    blocked = FakeScraper({1: BlockedError("403")})
+    fresh = FakeScraper()
+    scrapers = [blocked, fresh]
+    worker = Worker(api, lambda: scrapers.pop(0), idle_seconds=0)
+
+    stats = worker.run_round(10)
+
+    assert outcomes(api) == {1: "success", 2: "success"}
+    assert blocked.closed
+    assert fresh.requested == [1, 2]
+    assert stats.blocked == 0
+
+
+def test_run_closes_the_scraper():
+    scraper = FakeScraper()
+    make_worker(FakeApi([1]), scraper).run(once=True)
+    assert scraper.closed
 
 
 def test_results_are_sent_in_batches():
@@ -209,13 +261,13 @@ def test_expiring_lease_ends_the_round():
 def test_stop_releases_the_rest():
     api = FakeApi([1, 2, 3])
     worker = make_worker(api, FakeScraper())
-    original = worker.scraper.scrape_video
+    original = worker.scraper.get_video
 
     def scrape_then_stop(video_id):
         worker.stop.set()
         return original(video_id)
 
-    worker.scraper.scrape_video = scrape_then_stop
+    worker.scraper.get_video = scrape_then_stop
 
     assert worker.run() == EXIT_OK
     assert outcomes(api) == {1: "success", 2: "released", 3: "released"}
@@ -248,7 +300,7 @@ def test_run_max_videos_ends_on_empty_queue():
 
 def test_run_once_reports_abort():
     api = FakeApi([1, 2, 3])
-    scraper = FakeScraper({i: TikTokBlockedError("403") for i in (1, 2, 3)})
+    scraper = FakeScraper({i: BlockedError("403") for i in (1, 2, 3)})
 
     assert make_worker(api, scraper).run(once=True) == EXIT_ABORTED
 

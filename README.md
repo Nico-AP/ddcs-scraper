@@ -106,7 +106,7 @@ Variables set in the environment take precedence.
 | `DDCS_SUBMIT_BATCH_SIZE` | `10`      | Results sent per request, 1 to 50                                                                         |
 | `DDCS_IDLE_SECONDS`      | `300`     | Wait before asking again when the queue is empty or the server cannot be reached                          |
 | `TIKTOK_RATE_DELAY`      | `1.0`     | Minimum seconds between the starts of two video-page requests                                             |
-| `TIKTOK_RATE_JITTER`     | `0.3`     | Random variation of that interval as a fraction (0.3 = ±30%); `0` switches it off                         |
+| `TIKTOK_RATE_JITTER`     | `0.3`     | Random variation of that interval as a fraction below 1 (0.3 = ±30%); `0` switches it off                 |
 | `TIKTOK_CAPTION_DELAY`   | `0.0`     | Seconds to wait before each caption download                                                              |
 | `TIKTOK_FETCH_CAPTIONS`  | `True`    | Also download each video's original-language caption. If off, videos are stored without one for good.     |
 | `LOG_LEVEL`              | `INFO`    |                                                                                                           |
@@ -126,7 +126,10 @@ One **round**:
 
 1. Claim up to `DDCS_CLAIM_LIMIT` videos.
 2. For each video: load the page, read the video object embedded in it, and, if
-   the video has an original-language caption, download that file.
+   the video has an original-language caption, download that file. Loading and
+   reading pages is done by
+   [tiktok-metadata-kit](https://github.com/Nico-AP/tiktok-metadata-kit), which
+   also tries a request again twice when the network or TikTok's server fails.
 3. Send results in batches of `DDCS_SUBMIT_BATCH_SIZE` while scraping.
 4. Give back every claimed video that got no result.
 
@@ -143,7 +146,7 @@ Rounds follow each other without a gap while there is work.
 
 The rules are the ones ddcs-app's built-in scraper uses.
 
-- A refused request is retried once with fresh cookies.
+- A refused page is tried once more in a new session, with fresh cookies.
 - A round is **aborted** after 3 refused videos in a row, or after 5 videos in
   a row that failed for another reason. The second rule also catches TikTok
   changing its page structure.
@@ -157,8 +160,9 @@ The rules are the ones ddcs-app's built-in scraper uses.
 
 An abort is logged as an error. If rounds keep aborting with
 `consecutive_failures` while tiktok.com is reachable, the page structure has
-probably changed and the parser (`src/ddcs_scraper/tiktok/parsers.py`) needs
-fixing, here and in ddcs-app.
+probably changed. The parser then needs fixing in tiktok-metadata-kit (a new
+release, then `uv lock --upgrade-package tiktok-metadata-kit` here) and in
+ddcs-app.
 
 ### When the app cannot be reached
 

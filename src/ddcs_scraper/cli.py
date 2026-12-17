@@ -8,8 +8,7 @@ from types import FrameType
 from ddcs_scraper import __version__
 from ddcs_scraper.api import DDCSClient
 from ddcs_scraper.config import ConfigError, Settings
-from ddcs_scraper.tiktok.scraper import TikTokScraper
-from ddcs_scraper.worker import EXIT_API_ERROR, Worker
+from ddcs_scraper.worker import EXIT_API_ERROR, Worker, make_scraper
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx logs every request at INFO, with the full (signed) URL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     stop = threading.Event()
     _stop_on_signals(stop)
@@ -63,15 +64,12 @@ def main(argv: list[str] | None = None) -> int:
             scraper_id=settings.scraper_id,
             sleep=stop.wait,
         ),
-        scraper=TikTokScraper(
-            rate_delay=settings.rate_delay,
-            rate_jitter=settings.rate_jitter,
-            caption_delay=settings.caption_delay,
-        ),
+        new_scraper=make_scraper(settings.rate_delay, settings.rate_jitter),
         claim_limit=settings.claim_limit,
         submit_batch_size=settings.submit_batch_size,
         idle_seconds=settings.idle_seconds,
         fetch_captions=settings.fetch_captions,
+        caption_delay=settings.caption_delay,
         stop=stop,
     )
     logger.info("Scraper '%s' working for %s.", settings.scraper_id, settings.api_url)

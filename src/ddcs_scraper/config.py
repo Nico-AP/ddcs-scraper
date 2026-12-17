@@ -60,7 +60,7 @@ class Settings:
             ),
             idle_seconds=_float("DDCS_IDLE_SECONDS", 300.0),
             rate_delay=_float("TIKTOK_RATE_DELAY", 1.0),
-            rate_jitter=_float("TIKTOK_RATE_JITTER", 0.3, maximum=1.0),
+            rate_jitter=_float("TIKTOK_RATE_JITTER", 0.3, below=1.0),
             caption_delay=_float("TIKTOK_CAPTION_DELAY", 0.0),
             fetch_captions=_bool("TIKTOK_FETCH_CAPTIONS", default=True),
             log_level=os.environ.get("LOG_LEVEL", "").strip().upper() or "INFO",
@@ -86,7 +86,7 @@ def _int(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
-def _float(name: str, default: float, maximum: float | None = None) -> float:
+def _float(name: str, default: float, below: float | None = None) -> float:
     raw = _raw(name)
     if raw is None:
         return default
@@ -94,8 +94,8 @@ def _float(name: str, default: float, maximum: float | None = None) -> float:
         value = float(raw)
     except ValueError:
         value = None
-    if value is None or value < 0 or (maximum is not None and value > maximum):
-        upper = "" if maximum is None else f" and at most {maximum}"
+    if value is None or value < 0 or (below is not None and value >= below):
+        upper = "" if below is None else f" and less than {below:g}"
         msg = f"{name} must be a number, at least 0{upper}."
         raise ConfigError(msg)
     return value
