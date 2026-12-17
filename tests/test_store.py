@@ -6,7 +6,12 @@ import paramiko
 import pytest
 
 from ddcs_scraper import cli, store
-from ddcs_scraper.config import ConfigError, sftp_settings_from_env
+from ddcs_scraper.config import (
+    ConfigError,
+    MediaSettings,
+    Settings,
+    sftp_settings_from_env,
+)
 from ddcs_scraper.store import (
     DEFAULT_KEY_PATH,
     DEFAULT_KNOWN_HOSTS,
@@ -415,3 +420,70 @@ def test_check_store_command(env, ssh, settings, capsys):
 def test_check_store_command_reports_problems(env, capsys):
     assert cli.main(["check-store"]) == cli.EXIT_API_ERROR
     assert "SFTP_HOST" in capsys.readouterr().err
+
+
+MEDIA_ENV = (
+    "DDCS_MEDIA_CLAIM_LIMIT",
+    "MEDIA_COMPRESS_WORKERS",
+    "FFMPEG_THREADS",
+    "MEDIA_TMP_DIR",
+    "MEDIA_MAX_DOWNLOAD_MB",
+    "MEDIA_SOURCE",
+)
+
+
+def test_media_settings_from_env(env, tmp_path):
+    for name in MEDIA_ENV:
+        env.delenv(name, raising=False)
+    assert MediaSettings.from_env() == MediaSettings()
+
+    env.setenv("MEDIA_TMP_DIR", str(tmp_path / "media"))
+    env.setenv("MEDIA_MAX_DOWNLOAD_MB", "50")
+    env.setenv("MEDIA_SOURCE", "Watermarked")
+    settings = MediaSettings.from_env()
+    assert settings.tmp_dir == tmp_path / "media"
+    assert settings.tmp_dir.is_dir()
+    assert settings.max_download_bytes == 50_000_000
+    assert settings.watermark
+
+    env.setenv("MEDIA_SOURCE", "original")
+    with pytest.raises(ConfigError, match="MEDIA_SOURCE"):
+        MediaSettings.from_env()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["media", "--once"], ["--once", "media"], ["media", "--max-videos", "3"]],
+)
+def test_media_command_takes_the_run_options(env, argv):
+    env.setenv("DDCS_API_URL", "https://ddcs.test")
+    env.setenv("DDCS_API_TOKEN", "secret")
+    calls = []
+    env.setattr(
+        cli,
+        "run_media",
+        lambda settings, api, stop, **options: calls.append(options) or 0,
+    )
+
+    assert cli.main(argv) == 0
+    assert calls == [
+        {"once": "--once" in argv, "max_videos": 3 if "3" in argv else None}
+    ]
+
+
+def test_media_command_stops_without_store_settings(env, monkeypatch):
+    env.setenv("DDCS_API_URL", "https://ddcs.test")
+    env.setenv("DDCS_API_TOKEN", "secret")
+
+    assert cli.main(["media", "--once"]) == cli.EXIT_API_ERROR
+
+
+def test_stats_file_setting(env, tmp_path):
+    env.setenv("DDCS_API_URL", "https://ddcs.test")
+    env.setenv("DDCS_API_TOKEN", "secret")
+    env.delenv("STATS_FILE", raising=False)
+    assert Settings.from_env().stats_file is None
+
+    env.setenv("STATS_FILE", str(tmp_path / "logs" / "rounds.jsonl"))
+    assert Settings.from_env().stats_file == tmp_path / "logs" / "rounds.jsonl"
+    assert (tmp_path / "logs").is_dir()

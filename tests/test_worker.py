@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from tiktok_metadata_kit.scraper import (
     BlockedError,
@@ -19,6 +21,8 @@ from ddcs_scraper.worker import (
 
 
 class FakeApi:
+    scraper_id = "worker-1"
+
     def __init__(self, *claims, lease_seconds=3600.0, submit_error=None):
         self.claims = list(claims)
         self.lease_seconds = lease_seconds
@@ -321,3 +325,28 @@ def test_run_keeps_going_after_server_trouble():
 def test_cooldown_doubles_up_to_a_day():
     hours = [cooldown_seconds(n) / 3600 for n in range(1, 8)]
     assert hours == [1, 2, 4, 8, 16, 24, 24]
+
+
+def test_rounds_are_recorded_in_the_stats_file(tmp_path):
+    stats_file = tmp_path / "rounds.jsonl"
+    api = FakeApi([1, 2], [])
+    scraper = FakeScraper(pages={2: VideoUnavailableError(10204, "gone")})
+    worker = make_worker(api, scraper, stats_file=stats_file)
+
+    worker.run(max_videos=5)
+
+    # The second round found the queue empty and is left out.
+    [line] = stats_file.read_text().splitlines()
+    record = json.loads(line)
+    assert record["scraper_id"] == "worker-1"
+    assert record["mode"] == "metadata"
+    assert (record["claimed"], record["scraped"], record["unavailable"]) == (2, 1, 1)
+    assert record["page_seconds"] >= 0
+    assert "finished_at" in record
+    assert "videos_per_minute" in record
+
+
+def test_unwritable_stats_file_does_not_stop_the_worker(tmp_path):
+    worker = make_worker(FakeApi([1]), FakeScraper(), stats_file=tmp_path)
+
+    assert worker.run(once=True) == EXIT_OK

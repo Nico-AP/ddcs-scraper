@@ -6,6 +6,8 @@ import requests
 
 from ddcs_scraper.api import (
     CLAIM_PATH,
+    MEDIA_CLAIM_PATH,
+    MEDIA_RESULTS_PATH,
     RESULTS_PATH,
     RETRY_WAITS,
     DDCSApiError,
@@ -136,3 +138,70 @@ def test_too_large_request_is_split():
 
     assert [r["id_tiktok"] for r in answer] == [1, 2, 3]
     assert [len(payload["results"]) for _, payload in session.posts] == [3, 1, 2]
+
+
+def test_media_claim_reads_targets_and_paths():
+    client, session, _ = make_client(
+        FakeResponse(
+            body={
+                "lease_expires_at": "2026-10-07T09:15:00Z",
+                "results": [
+                    {
+                        "id_tiktok": 7470493179767344430,
+                        "need_caption": True,
+                        "max_duration": None,
+                        "paths": {
+                            "video": "videos/430/7470493179767344430_360p_1fps.mp4",
+                            "slideshow_dir": "slideshows/430/7470493179767344430/",
+                        },
+                    }
+                ],
+            },
+            headers={"Date": "Wed, 07 Oct 2026 08:15:00 GMT"},
+        )
+    )
+
+    claim = client.claim_media(20)
+
+    assert session.posts == [
+        ("https://ddcs.test" + MEDIA_CLAIM_PATH, {"limit": 20, "scraper_id": "host-1"})
+    ]
+    [target] = claim.targets
+    assert target.need_caption
+    assert target.max_duration is None
+    assert target.video_path == "videos/430/7470493179767344430_360p_1fps.mp4"
+    assert target.slideshow_dir == "slideshows/430/7470493179767344430/"
+    assert claim.lease_seconds == timedelta(hours=1).total_seconds()
+
+
+def test_media_claim_with_unexpected_answer_is_an_api_error():
+    client, _, _ = make_client(
+        FakeResponse(
+            body={"lease_expires_at": "2026-10-07T09:15:00Z", "results": [{"id": 1}]}
+        )
+    )
+
+    with pytest.raises(DDCSApiError, match="media claim"):
+        client.claim_media(20)
+
+
+def test_media_results_name_the_worker_and_are_split_when_too_large():
+    client, session, _ = make_client(FakeResponse(413), statuses, statuses)
+    results = [{"id_tiktok": i, "outcome": "released"} for i in (1, 2, 3)]
+
+    answer = client.submit_media(results)
+
+    assert [r["id_tiktok"] for r in answer] == [1, 2, 3]
+    assert {url for url, _ in session.posts} == {
+        "https://ddcs.test" + MEDIA_RESULTS_PATH
+    }
+    assert all(payload["scraper_id"] == "host-1" for _, payload in session.posts)
+
+
+def test_auth_error_names_the_missing_permission():
+    client, _, _ = make_client(FakeResponse(403), FakeResponse(403))
+
+    with pytest.raises(DDCSAuthError, match="Can claim media targets"):
+        client.claim_media(1)
+    with pytest.raises(DDCSAuthError, match="Can claim scrape targets"):
+        client.claim(1)

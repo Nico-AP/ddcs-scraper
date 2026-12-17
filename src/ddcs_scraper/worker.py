@@ -6,11 +6,14 @@ failures follows the built-in scraper of ddcs-app
 whichever scraper gets it.
 """
 
+import json
 import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from tiktok_metadata_kit.scraper import (
@@ -23,6 +26,7 @@ from tiktok_metadata_kit.scraper import (
 )
 
 from ddcs_scraper.api import Claim, DDCSApiError, DDCSClient, DDCSRequestError
+from ddcs_scraper.store import StoreError
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,10 @@ class RoundStats:
     aborted: bool = False
     abort_reason: str = ""
     seconds: float = 0.0
+    # Time spent loading pages (including the wait for the pace and a
+    # retry in a new session) and fetching captions.
+    page_seconds: float = 0.0
+    caption_seconds: float = 0.0
 
     @property
     def videos_per_minute(self) -> float:
@@ -78,7 +86,8 @@ class RoundStats:
 class _Outbox:
     """Collects results and sends them in batches."""
 
-    api: DDCSClient
+    # Sends a batch; returns the server's status for each result.
+    send: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
     batch_size: int
     stats: RoundStats
     _results: list[dict[str, Any]] = field(default_factory=list)
@@ -91,7 +100,7 @@ class _Outbox:
     def flush(self) -> None:
         while self._results:
             batch = self._results[: self.batch_size]
-            statuses = self.api.submit(batch)
+            statuses = self.send(batch)
             del self._results[: len(batch)]
             for status in statuses:
                 if status.get("status") in ("invalid", "not_claimed"):
@@ -105,6 +114,8 @@ class _Outbox:
 
 
 class Worker:
+    # Written to the statistics file, to tell the workers' rounds apart.
+    MODE = "metadata"
     # Requests TikTok refused (403/429) in a row before a round is aborted.
     CONSECUTIVE_BLOCKS_BEFORE_ABORT = 3
     # Videos failing in a row for another reason (no data on the page,
@@ -123,6 +134,7 @@ class Worker:
         idle_seconds: float = 300.0,
         fetch_captions: bool = True,
         caption_delay: float = 0.0,
+        stats_file: Path | None = None,
         stop: threading.Event | None = None,
     ) -> None:
         self.new_scraper = new_scraper
@@ -133,6 +145,8 @@ class Worker:
         self.idle_seconds = idle_seconds
         self.fetch_captions = fetch_captions
         self.caption_delay = caption_delay
+        # One JSON line per round is appended here, if set.
+        self.stats_file = stats_file
         self.stop = stop or threading.Event()
 
     def run(self, *, once: bool = False, max_videos: int | None = None) -> int:
@@ -164,17 +178,20 @@ class Worker:
             except DDCSRequestError as e:
                 logger.error("Stopping: %s", e)  # noqa: TRY400
                 return EXIT_API_ERROR
-            except DDCSApiError as e:
+            except (DDCSApiError, StoreError) as e:
                 # Results that could not be sent are lost; their videos
-                # return to the queue when the lease runs out.
-                logger.error("Could not talk to the server: %s", e)  # noqa: TRY400
+                # return to the queue when the lease runs out. A store
+                # problem (media worker only) released its videos.
+                what = "ddcs-store" if isinstance(e, StoreError) else "the server"
+                logger.error("Could not use %s: %s", what, e)  # noqa: TRY400
                 if once:
                     return EXIT_API_ERROR
-                self._wait(self.idle_seconds, "trying the server again")
+                self._wait(self.idle_seconds, f"trying {what} again")
                 continue
 
             if stats.claimed:
                 self._log_round(stats)
+            self._record_round(stats)
             if stats.aborted:
                 consecutive_aborts += 1
             elif stats.got_answers:
@@ -205,7 +222,7 @@ class Worker:
             claim.lease_seconds / 60,
         )
 
-        outbox = _Outbox(self.api, self.submit_batch_size, stats)
+        outbox = _Outbox(self.api.submit, self.submit_batch_size, stats)
         # Videos no result was queued for yet; given back at the end.
         unreported = dict.fromkeys(claim.video_ids)
         try:
@@ -260,7 +277,7 @@ class Worker:
 
             stats.requested += 1
             try:
-                video = self._get_video(video_id)
+                video = self._get_video(video_id, stats)
             except BlockedError:
                 # Says nothing about the video: it goes back to the queue.
                 stats.blocked += 1
@@ -299,7 +316,7 @@ class Worker:
         # A streak too short to abort on: ordinary failures.
         report_failures()
 
-    def _get_video(self, video_id: int) -> Video:
+    def _get_video(self, video_id: int, stats: RoundStats) -> Video:
         """Load a video's page; if TikTok refuses it, once more in a new session.
 
         Raises:
@@ -307,6 +324,7 @@ class Worker:
             VideoUnavailableError: TikTok reports the video as gone or private.
             ScraperError: The page could not be loaded or read.
         """
+        started = time.monotonic()
         try:
             return self.scraper.get_video(video_id)
         except BlockedError:
@@ -315,6 +333,8 @@ class Worker:
             # The new scraper is not paced yet; keep to the usual interval.
             self.stop.wait(self.scraper.delay)
             return self.scraper.get_video(video_id)
+        finally:
+            stats.page_seconds += time.monotonic() - started
 
     def _fetch_caption(self, video: Video, stats: RoundStats) -> dict[str, Any]:
         """Get the video's original-language caption in the shape the API expects.
@@ -328,12 +348,15 @@ class Worker:
             return {"status": "none_available"}
         if self.caption_delay:
             self.stop.wait(self.caption_delay)
+        started = time.monotonic()
         try:
             caption = self.scraper.get_caption(video)
         except ScraperError as e:
             logger.warning("Could not fetch caption for video %s: %s", video.id, e)
             stats.captions_failed += 1
             return {"status": "failed"}
+        finally:
+            stats.caption_seconds += time.monotonic() - started
 
         if caption is None:
             return {"status": "none_available"}
@@ -369,6 +392,29 @@ class Worker:
             if not best_effort:
                 raise
             logger.warning("Could not release the remaining videos.", exc_info=True)
+
+    def _record_round(self, stats: RoundStats) -> None:
+        """Append the round's statistics to the statistics file, as one JSON line.
+
+        Rounds that found the queue empty are left out.
+        """
+        if self.stats_file is None or not (stats.claimed or stats.aborted):
+            return
+        record = {
+            "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "scraper_id": self.api.scraper_id,
+            "mode": self.MODE,
+            **{
+                name: round(value, 2) if isinstance(value, float) else value
+                for name, value in asdict(stats).items()
+            },
+            "videos_per_minute": stats.videos_per_minute,
+        }
+        try:
+            with self.stats_file.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(record) + "\n")
+        except OSError as e:
+            logger.warning("Could not write to %s: %s", self.stats_file, e)
 
     def _wait(self, seconds: float, what: str) -> None:
         if seconds >= 60:  # noqa: PLR2004
