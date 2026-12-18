@@ -25,9 +25,10 @@ from ddcs_scraper.store import (
 
 
 class FakeRemoteFile:
-    def __init__(self, path, *, fail_after=None, drop=False):
+    def __init__(self, path, *, fail_after=None, error=None, drop=False):
         self.path = path
         self.fail_after = fail_after
+        self.error = error or paramiko.SSHException("connection lost")
         self.drop = drop
         self.handle = path.open("wb")
         self.written = 0
@@ -37,8 +38,7 @@ class FakeRemoteFile:
 
     def write(self, data):
         if self.fail_after is not None and self.written >= self.fail_after:
-            msg = "connection lost"
-            raise paramiko.SSHException(msg)
+            raise self.error
         self.written += len(data)
         if not self.drop:
             self.handle.write(data)
@@ -155,10 +155,19 @@ def test_paths_outside_the_root_are_refused(remote, video, path):
     assert files_in(remote) == []
 
 
-def test_interrupted_upload_leaves_no_file_under_the_final_name(remote, video):
-    sftp = FakeSftp(remote, fail_after=store.CHUNK_BYTES)
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (paramiko.SSHException("connection lost"), "connection lost"),
+        (EOFError(), "the connection was closed"),
+    ],
+)
+def test_interrupted_upload_leaves_no_file_under_the_final_name(
+    remote, video, error, message
+):
+    sftp = FakeSftp(remote, fail_after=store.CHUNK_BYTES, error=error)
 
-    with pytest.raises(StoreError, match="connection lost"):
+    with pytest.raises(StoreError, match=message):
         MediaStore(sftp).upload(video, "videos/1234.mp4")
 
     assert files_in(remote) == ["videos/1234.mp4.part"]

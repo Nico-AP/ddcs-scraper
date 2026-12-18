@@ -355,8 +355,9 @@ class MediaStore:
 
             self._sftp.posix_rename(part, target)
 
-        except paramiko.SSHException as e:
-            msg = f"Could not store {path}: {e}"
+        except (paramiko.SSHException, EOFError) as e:
+            # EOFError: the connection was closed, e.g. by the network.
+            msg = f"Could not store {path}: {str(e) or 'the connection was closed'}"
             raise StoreError(msg) from e
 
         return StoredFile(path=path, size_bytes=size, sha256=digest.hexdigest())
