@@ -399,7 +399,7 @@ requires-dist = [
     { name = "paramiko", specifier = ">=3.5" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "requests", specifier = ">=2.32" },
-    { name = "tiktok-metadata-kit", specifier = ">=0.2,<0.3" },
+    { name = "tiktok-metadata-kit", specifier = ">=0.2.1" },
 ]
 
 [package.metadata.requires-dev]
@@ -625,14 +625,14 @@ wheels = [
 
 [[package]]
 name = "tiktok-metadata-kit"
-version = "0.2.0"
+version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/55/8f5befe070dc1d4a9237f6b66c0323e79093552be896b6e0199ba4f70089/tiktok_metadata_kit-0.2.0.tar.gz", hash = "sha256:200137befcd82f920eccd4108a8e3b0e580087daa6c81fdbf9ffa236dc18894b", size = 134945, upload-time = "2026-12-17T14:39:26.278Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/f6/fa6eae4ca2041995b7283fd23bd7354d56b085a45d308ee8b9089cf2421e/tiktok_metadata_kit-0.2.1.tar.gz", hash = "sha256:c5a4c0f56b5a54b2abee1f9d4826c565bc2ba4e90ca83406fbb76f3ea8186f58", size = 135088, upload-time = "2026-12-18T10:36:52.914Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/8d/e08329061f6558fe8cdd6a9dae93808f56e67c561186f4080b396c649377/tiktok_metadata_kit-0.2.0-py3-none-any.whl", hash = "sha256:4d035bea281cb84b9c605b1dca2615df8fbd08df9cd37512e0e8cfbf0a27e34e", size = 48219, upload-time = "2026-12-17T14:39:24.98Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/06/c32e4421fc2111874458b6def592450e1e95be2e0143b117b94f22ecdc5f/tiktok_metadata_kit-0.2.1-py3-none-any.whl", hash = "sha256:223c057b477839f787b0f38825b0a8e8d25c5e6b1f0110d986074e7a4bb7d43e", size = 48298, upload-time = "2026-12-18T10:36:51.45Z" },
 ]
 
 [[package]]
