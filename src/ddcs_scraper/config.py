@@ -149,6 +149,7 @@ def sftp_settings_from_env() -> SftpSettings:
         key_path=Path(_raw("SFTP_KEY_PATH") or DEFAULT_KEY_PATH).expanduser(),
         known_hosts=Path(_raw("SFTP_KNOWN_HOSTS") or DEFAULT_KNOWN_HOSTS).expanduser(),
         root=_raw("SFTP_ROOT") or ".",
+        use_agent=_bool("SFTP_USE_AGENT", default=False),
     )
 
 

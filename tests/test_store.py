@@ -313,6 +313,90 @@ def test_missing_key_is_reported_before_connecting(ssh, settings, tmp_path):
     assert ssh.instances == []
 
 
+class FakeAgentKey:
+    def __init__(self, data):
+        self.data = data
+
+    def get_base64(self):
+        return self.data
+
+
+class FakeAgent:
+    keys: tuple = ()
+    closed = False
+
+    def get_keys(self):
+        return self.keys
+
+    def close(self):
+        FakeAgent.closed = True
+
+
+@pytest.fixture
+def agent(monkeypatch, settings):
+    settings.key_path.with_name("id_ed25519.pub").write_text(
+        "ssh-ed25519 AAAAworker nico@laptop\n"
+    )
+    FakeAgent.keys = (FakeAgentKey("AAAAother"), FakeAgentKey("AAAAworker"))
+    FakeAgent.closed = False
+    monkeypatch.setattr(store.paramiko, "Agent", FakeAgent)
+    monkeypatch.setenv("SSH_AUTH_SOCK", "agent.sock")
+    return FakeAgent
+
+
+def with_agent(settings):
+    return SftpSettings(
+        host=settings.host,
+        user=settings.user,
+        key_path=settings.key_path,
+        known_hosts=settings.known_hosts,
+        use_agent=True,
+    )
+
+
+def test_agent_signs_in_with_the_configured_key_only(ssh, settings, agent):
+    MediaStore.connect(with_agent(settings)).close()
+
+    kwargs = ssh.instances[0].connect_kwargs
+    assert kwargs["pkey"].get_base64() == "AAAAworker"
+    assert "key_filename" not in kwargs
+    assert kwargs["allow_agent"] is False
+    assert kwargs["look_for_keys"] is False
+    assert agent.closed
+
+
+def test_agent_without_the_key_is_explained(ssh, settings, agent):
+    agent.keys = (FakeAgentKey("AAAAother"),)
+
+    with pytest.raises(StoreError, match="ssh-add"):
+        MediaStore.connect(with_agent(settings))
+    assert ssh.instances == []
+    assert agent.closed
+
+
+def test_missing_agent_is_explained(ssh, settings, agent, monkeypatch):
+    agent.keys = ()
+    monkeypatch.delenv("SSH_AUTH_SOCK")
+
+    with pytest.raises(StoreError, match="no ssh agent is running"):
+        MediaStore.connect(with_agent(settings))
+
+
+def test_agent_needs_the_public_key_file(ssh, settings, agent):
+    settings.key_path.with_name("id_ed25519.pub").unlink()
+
+    with pytest.raises(StoreError, match="Public key not found"):
+        MediaStore.connect(with_agent(settings))
+
+
+def test_agent_is_closed_when_the_login_fails(ssh, settings, agent):
+    ssh.error = paramiko.SSHException("Authentication failed.")
+
+    with pytest.raises(StoreError, match="Authentication failed"):
+        MediaStore.connect(with_agent(settings))
+    assert agent.closed
+
+
 # --- Trust on first use ---
 
 
@@ -372,7 +456,13 @@ SFTP_ENV = ("SFTP_HOST", "SFTP_PORT", "SFTP_USER", "SFTP_KEY_PATH")
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # no .env file from the project
-    for name in (*SFTP_ENV, "SFTP_KNOWN_HOSTS", "SFTP_ROOT", "DDCS_SCRAPER_ID"):
+    for name in (
+        *SFTP_ENV,
+        "SFTP_KNOWN_HOSTS",
+        "SFTP_ROOT",
+        "SFTP_USE_AGENT",
+        "DDCS_SCRAPER_ID",
+    ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
@@ -390,6 +480,11 @@ def test_settings_from_env(env):
         settings.known_hosts == DEFAULT_KNOWN_HOSTS == Path.home() / ".ssh/known_hosts"
     )
     assert settings.root == "."
+
+    assert settings.use_agent is False
+
+    env.setenv("SFTP_USE_AGENT", "true")
+    assert sftp_settings_from_env().use_agent is True
 
     env.setenv("SFTP_KEY_PATH", "~/.ssh/worker_key")
     env.setenv("SFTP_KNOWN_HOSTS", "/etc/ddcs/known_hosts")

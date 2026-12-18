@@ -7,6 +7,8 @@ The app decides where each file goes; this module puts it there:
 
 * The server's host key is trusted on first use, and every later connection refuses
   a different key. The store is only reachable through WI's VPN.
+* The worker logs in with its key file, which must not have a passphrase,
+  or, with ``use_agent``, with the same key held by a running ssh agent.
 * A file is written as ``<path>.part`` and renamed once complete, so a
   file under its final name is always whole. The rename replaces an
   existing file, e.g. when a video is scraped again.
@@ -18,11 +20,12 @@ import base64
 import hashlib
 import io
 import logging
+import os
 import posixpath
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol, Self
+from typing import Any, BinaryIO, Protocol, Self
 
 import paramiko
 
@@ -53,6 +56,9 @@ class SftpSettings:
         user: The SFTP account the workers share.
         key_path: This worker's private key; its public key is registered
             with the account.
+        use_agent: Sign in with the key held by the ssh agent instead of
+            reading ``key_path``: for a key with a passphrase, unlocked with
+            ``ssh-add``. The agent's key is found by ``<key_path>.pub``.
         known_hosts: Where ddcs-store's host key is kept; written on the
             first connection if the key isn't in it yet.
         root: Folder the app's paths are relative to; ``.`` is the folder
@@ -66,6 +72,7 @@ class SftpSettings:
     known_hosts: Path = DEFAULT_KNOWN_HOSTS
     port: int = 22
     root: str = "."
+    use_agent: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,44 @@ class TrustOnFirstUse(paramiko.MissingHostKeyPolicy):
             fingerprint(key),
             self.known_hosts,
         )
+
+
+def _agent_key(key_path: Path) -> tuple[paramiko.Agent, paramiko.AgentKey]:
+    """The ssh agent's copy of the key at ``key_path``, found by its public key.
+
+    Only that key is used, never others the agent holds. The agent must stay
+    open until the login is done.
+
+    Raises:
+        StoreError: The public key file is missing, or the agent doesn't
+            hold that key.
+    """
+    public_path = key_path.with_name(key_path.name + ".pub")
+    try:
+        wanted = public_path.read_text().split()[1]
+    except (OSError, IndexError) as e:
+        msg = (
+            f"Public key not found: {public_path}; it says which key in the "
+            "ssh agent to use."
+        )
+        raise StoreError(msg) from e
+
+    agent = paramiko.Agent()
+    for key in agent.get_keys():
+        if key.get_base64() == wanted:
+            return agent, key
+    agent.close()
+    if not os.environ.get("SSH_AUTH_SOCK"):
+        msg = (
+            "SFTP_USE_AGENT is set, but no ssh agent is running "
+            "(SSH_AUTH_SOCK is not set)."
+        )
+    else:
+        msg = (
+            f"The ssh agent doesn't hold the key {key_path}. Add it with: "
+            f"ssh-add --apple-use-keychain {key_path} (macOS) or ssh-add {key_path}"
+        )
+    raise StoreError(msg)
 
 
 def fingerprint(key: paramiko.PKey) -> str:
@@ -176,7 +221,13 @@ class MediaStore:
             StoreError: The connection failed, the host key changed, or the
                 key was refused.
         """
-        if not settings.key_path.is_file():
+        agent: paramiko.Agent | None = None
+        if settings.use_agent:
+            agent, agent_key = _agent_key(settings.key_path)
+            login: dict[str, Any] = {"pkey": agent_key}
+        elif settings.key_path.is_file():
+            login = {"key_filename": str(settings.key_path)}
+        else:
             msg = f"SFTP key not found: {settings.key_path}"
             raise StoreError(msg)
 
@@ -191,7 +242,7 @@ class MediaStore:
                 settings.host,
                 port=settings.port,
                 username=settings.user,
-                key_filename=str(settings.key_path),
+                **login,
                 allow_agent=False,
                 look_for_keys=False,
                 timeout=CONNECT_TIMEOUT_SECONDS,
@@ -214,7 +265,8 @@ class MediaStore:
             msg = (
                 f"The key {settings.key_path} is protected by a passphrase, which "
                 "the worker cannot enter. Create a key without one for the "
-                "worker and set SFTP_KEY_PATH to it."
+                "worker and set SFTP_KEY_PATH to it, or unlock the key with "
+                "ssh-add and set SFTP_USE_AGENT=true."
             )
             raise StoreError(msg) from e
         except paramiko.SSHException as e:
@@ -225,6 +277,10 @@ class MediaStore:
             client.close()
             msg = f"Could not reach {settings.host}:{settings.port}: {e}"
             raise StoreError(msg) from e
+        finally:
+            # The agent is only needed to sign in.
+            if agent is not None:
+                agent.close()
 
         logger.info(
             "Connected to ddcs-store at %s as %s.", settings.host, settings.user

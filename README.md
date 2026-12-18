@@ -200,7 +200,9 @@ Setup, in addition to the one above:
 3. Send your public SSH key (`~/.ssh/id_ed25519.pub`; create it with
    `ssh-keygen -t ed25519 -N ""` if missing) to the ddcs-store admin, who
    adds it to the workers' shared account. The key must not have a
-   passphrase.
+   passphrase, unless you unlock it in the ssh agent (`ssh-add`) and set
+   `SFTP_USE_AGENT=true`; that suits a machine you're logged in to, not an
+   unattended server.
 4. Set `SFTP_HOST` and `SFTP_USER` in `.env`.
 5. Connect to the institution's VPN and run `uv run ddcs-scraper check-store`.
 
