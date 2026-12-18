@@ -464,7 +464,7 @@ class _Round:
             return True
         return False
 
-    def _fetch(self, target: MediaTarget) -> _Job | None:  # noqa: C901, PLR0911
+    def _fetch(self, target: MediaTarget) -> _Job | None:  # noqa: PLR0911
         """Load the page and download the media; report what ends here."""
         worker = self.worker
         video_id = target.id_tiktok
@@ -491,6 +491,11 @@ class _Round:
                 self.failure_streak.clear()
                 self._abort(ABORT_REASON_CONSECUTIVE_FAILURES)
             return None
+        except Exception as error:
+            # A bug, but only this video's: reported, so it isn't handed out again.
+            logger.exception("Unexpected error loading video %s.", video_id)
+            self._report_failed(target, STAGE_PAGE, error)
+            return None
 
         self._served()
         result: dict[str, Any] = {"data": video.raw}
@@ -505,9 +510,22 @@ class _Round:
             return None
 
         folder = self.folder / str(video_id)
+        saved = self._download(target, video, folder)
+        if saved is None:
+            return None
+        self.consecutive_blocks = 0
+        if target.need_caption:
+            result["caption"] = worker._fetch_caption(video, self.stats)  # noqa: SLF001
+        return _Job(target=target, result=result, saved=saved, folder=folder)
+
+    def _download(
+        self, target: MediaTarget, video: Video, folder: Path
+    ) -> SavedMedia | None:
+        """Download the media to ``folder``; report and clean up if that fails."""
+        worker = self.worker
         started = time.monotonic()
         try:
-            saved = worker.scraper.download_media(
+            return worker.scraper.download_media(
                 video,
                 folder,
                 watermark=worker.watermark,
@@ -516,25 +534,22 @@ class _Round:
         except BlockedError:
             shutil.rmtree(folder, ignore_errors=True)
             self._blocked()
-            return None
-        except ScraperError as error:
-            shutil.rmtree(folder, ignore_errors=True)
-            self.consecutive_blocks = 0
-            self._report_failed(target, STAGE_DOWNLOAD, error)
-            self.stats.download_failed += 1
-            return None
         except OSError:
             shutil.rmtree(folder, ignore_errors=True)
-            logger.exception("Could not save the media of video %s.", video_id)
+            logger.exception("Could not save the media of video %s.", video.id)
             self._abort(ABORT_REASON_DISK)
-            return None
+        except Exception as error:
+            # ScraperError, or a bug that concerns only this video.
+            shutil.rmtree(folder, ignore_errors=True)
+            if isinstance(error, ScraperError):
+                self.consecutive_blocks = 0
+            else:
+                logger.exception("Unexpected error downloading video %s.", video.id)
+            self._report_failed(target, STAGE_DOWNLOAD, error)
+            self.stats.download_failed += 1
         finally:
             self.stats.download_seconds += time.monotonic() - started
-
-        self.consecutive_blocks = 0
-        if target.need_caption:
-            result["caption"] = worker._fetch_caption(video, self.stats)  # noqa: SLF001
-        return _Job(target=target, result=result, saved=saved, folder=folder)
+        return None
 
     def _timed(
         self,

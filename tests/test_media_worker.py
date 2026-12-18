@@ -432,15 +432,22 @@ def test_stop_finishes_downloaded_videos_and_releases_the_rest(tmp_path, fake_co
     assert outcomes(api) == {1: "success", 2: "released", 3: "released"}
 
 
-def test_unexpected_error_releases_the_claim(tmp_path, fake_compress):
-    api = FakeApi([target(1), target(2)])
-    scraper = FakeScraper(pages={1: RuntimeError("bug")})
+def test_unexpected_error_fails_only_that_video(tmp_path, fake_compress):
+    api = FakeApi([target(1), target(2), target(3)])
+    scraper = FakeScraper(
+        pages={1: RuntimeError("bug")},
+        downloads={2: UnicodeEncodeError("ascii", "\u2013", 0, 1, "bad header")},
+    )
     worker = make_worker(api, scraper, FakeStore(), tmp_path)
 
-    with pytest.raises(RuntimeError):
-        worker.run_round(20)
+    stats = worker.run_round(20)
 
-    assert outcomes(api) == {1: "released", 2: "released"}
+    submitted = api.submitted
+    assert [submitted[i].get("error_stage") for i in (1, 2)] == ["page", "download"]
+    assert submitted[2]["error_type"] == "UnicodeEncodeError"
+    assert submitted[3]["outcome"] == "success"
+    assert (stats.failed, stats.download_failed) == (2, 1)
+    assert list(tmp_path.iterdir()) == []
 
 
 needs_ffmpeg = pytest.mark.skipif(
